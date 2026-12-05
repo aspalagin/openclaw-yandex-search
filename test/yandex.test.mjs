@@ -260,17 +260,17 @@ test("searchYandex: mode=async без фолбэка, mode=sync без searchAsy
   assert.deepEqual(syncOnly.calls.map((call) => call.url), [YANDEX_SYNC]);
 
   const syncEmpty = createFakeFetch([{ match: YANDEX_SYNC, handle: () => jsonResponse(yandexSyncResponse(fixture("yandex-error-15.xml"))) }]);
-  assert.deepEqual(await searchYandex(baseParams, { ...creds, fetchImpl: syncEmpty.fetchImpl, mode: "sync" }), []);
+  assert.deepEqual(await searchYandex(baseParams, { ...creds, ...fastYandex, fetchImpl: syncEmpty.fetchImpl, mode: "sync" }), []);
 
   const syncLimited = createFakeFetch([{ match: YANDEX_SYNC, handle: () => textResponse(RATE_LIMITED, { status: 429 }) }]);
   await assert.rejects(
-    searchYandex(baseParams, { ...creds, fetchImpl: syncLimited.fetchImpl, mode: "sync" }),
+    searchYandex(baseParams, { ...creds, ...fastYandex, fetchImpl: syncLimited.fetchImpl, mode: "sync" }),
     (err) => err.name === "EngineError" && err.status === 429 && /синхронном/.test(err.message),
   );
 
   const syncNoData = createFakeFetch([{ match: YANDEX_SYNC, handle: () => jsonResponse({}) }]);
   await assert.rejects(
-    searchYandex(baseParams, { ...creds, fetchImpl: syncNoData.fetchImpl, mode: "sync" }),
+    searchYandex(baseParams, { ...creds, ...fastYandex, fetchImpl: syncNoData.fetchImpl, mode: "sync" }),
     (err) => err.name === "EngineError" && /rawData/.test(err.message),
   );
 });

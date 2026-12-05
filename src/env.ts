@@ -111,6 +111,16 @@ export function pluginYandexMode(config: unknown, pluginConfig?: Record<string, 
   return asRecord(entry?.yandex)?.mode;
 }
 
+/** plugins.entries.<id>.config.yandex.{syncMinIntervalMs, syncMaxQueueWaitMs} как заданы в конфиге (undefined, если не заданы). */
+export function pluginYandexSyncLimits(
+  config: unknown,
+  pluginConfig?: Record<string, unknown>,
+): { syncMinIntervalMs?: unknown; syncMaxQueueWaitMs?: unknown } {
+  const entry = pluginEntryConfig(config) ?? pluginConfig;
+  const yandex = asRecord(entry?.yandex);
+  return { syncMinIntervalMs: yandex?.syncMinIntervalMs, syncMaxQueueWaitMs: yandex?.syncMaxQueueWaitMs };
+}
+
 /** plugins.entries.<id>.config.multi.maxResults, приведённое к диапазону 1–10, либо undefined. */
 export function pluginMaxResults(config: unknown, pluginConfig?: Record<string, unknown>): number | undefined {
   const entry = pluginEntryConfig(config) ?? pluginConfig;
