@@ -11,9 +11,13 @@
  * поэтому по умолчанию (`mode: "auto"`) он используется только как запасной путь, когда searchAsync
  * отвергает запрос на старте кодами 429 («rate limit exceeded») или 501 («unknown service»):
  * с октября 2026 отложенный сервис подолгу отвечает так на каждый запрос, а синхронный работает.
+ *
+ * Квота синхронного метода — один запрос в секунду на каталог, поэтому каждый синхронный POST (и в режиме sync,
+ * и запасной из auto) сначала занимает слот в очереди каталога (rate-limit.ts); на HTTP 429 — одна повторная попытка.
  */
 
 import { XMLParser } from "fast-xml-parser";
+import { acquireYandexSyncSlot } from "./rate-limit.js";
 import type { EngineSearchParams, FetchLike, PluginLogger, SearchRow } from "./types.js";
 import {
   EngineError,
@@ -49,6 +53,28 @@ export const YANDEX_SYNC_FALLBACK_STATUSES: ReadonlySet<number> = new Set([429, 
 export function resolveYandexMode(value: unknown): YandexMode {
   const code = typeof value === "string" ? value.trim().toLowerCase() : "";
   return (YANDEX_MODES as readonly string[]).includes(code) ? (code as YandexMode) : YANDEX_DEFAULT_MODE;
+}
+
+/** Интервал между синхронными запросами одного каталога: квота — 1 запрос в секунду, 100 мс запаса. 0 отключает очередь. */
+export const YANDEX_SYNC_MIN_INTERVAL_MS = 1100;
+/** Сколько синхронный запрос согласен ждать своей очереди; дольше — отказ без обращения к API. */
+export const YANDEX_SYNC_MAX_QUEUE_WAIT_MS = 15000;
+
+export interface YandexSyncLimits {
+  syncMinIntervalMs: number;
+  syncMaxQueueWaitMs: number;
+}
+
+function nonNegativeMs(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
+/** Настройки очереди синхронных запросов; всё, кроме неотрицательных чисел, заменяется значениями по умолчанию. */
+export function resolveYandexSyncLimits(raw: { syncMinIntervalMs?: unknown; syncMaxQueueWaitMs?: unknown } = {}): YandexSyncLimits {
+  return {
+    syncMinIntervalMs: nonNegativeMs(raw.syncMinIntervalMs, YANDEX_SYNC_MIN_INTERVAL_MS),
+    syncMaxQueueWaitMs: nonNegativeMs(raw.syncMaxQueueWaitMs, YANDEX_SYNC_MAX_QUEUE_WAIT_MS),
+  };
 }
 /** Первый опрос операции: по замерам Яндекс обычно готов уже через доли секунды. */
 export const YANDEX_POLL_INITIAL_DELAY_MS = 300;
@@ -388,6 +414,10 @@ export interface YandexEngineOptions {
   period?: YandexPeriod;
   /** Режим обращения к API; по умолчанию auto. */
   mode?: YandexMode;
+  /** Интервал между синхронными запросами каталога, мс; по умолчанию YANDEX_SYNC_MIN_INTERVAL_MS, 0 отключает очередь. */
+  syncMinIntervalMs?: number;
+  /** Предел ожидания слота в очереди, мс; по умолчанию YANDEX_SYNC_MAX_QUEUE_WAIT_MS. */
+  syncMaxQueueWaitMs?: number;
 }
 
 interface OperationPayload {
@@ -479,7 +509,10 @@ async function runYandexSearch(params: EngineSearchParams, options: YandexEngine
   }
 }
 
-/** Синхронный WebSearch.Search: один POST, rawData в ответе. */
+/**
+ * Синхронный WebSearch.Search: один POST, rawData в ответе. Перед каждым POST запрос занимает слот в очереди каталога;
+ * на HTTP 429 — одна повторная попытка, тоже через очередь.
+ */
 async function runSyncSearch(
   params: EngineSearchParams,
   options: YandexEngineOptions,
@@ -487,21 +520,51 @@ async function runSyncSearch(
   signal: AbortSignal,
 ): Promise<SearchRow[]> {
   const fetchImpl = options.fetchImpl ?? fetch;
+  const logger = options.logger ?? silentLogger;
   const failure = (err: unknown) => toEngineError("yandex", err, { externalSignal: params.signal, timeoutMs: params.timeoutMs });
+  const { syncMinIntervalMs, syncMaxQueueWaitMs } = resolveYandexSyncLimits(options);
+  /** Текст первого отказа 429; задан — значит, идёт повторная попытка. */
+  let rateLimited: string | undefined;
+
   try {
-    const response = await fetchImpl(YANDEX_SEARCH_SYNC_URL, {
-      method: "POST",
-      headers: request.headers,
-      body: request.body,
-      signal,
-    });
-    if (!response.ok) {
-      throw new EngineError("yandex", `HTTP ${response.status} при синхронном поиске: ${await readResponseText(response)}`, {
-        status: response.status,
+    for (;;) {
+      if (syncMinIntervalMs > 0) {
+        let waitedMs: number;
+        try {
+          waitedMs = await acquireYandexSyncSlot(options.folderId, {
+            minIntervalMs: syncMinIntervalMs,
+            maxWaitMs: syncMaxQueueWaitMs,
+            signal,
+          });
+        } catch (err) {
+          // Повтору не хватило места в очереди: в ошибке остаётся и сам отказ 429, и причина, по которой повтора не было.
+          if (rateLimited !== undefined && err instanceof EngineError) {
+            throw new EngineError("yandex", `${rateLimited}; повтор не отправлен: ${err.message}`, { status: 429 });
+          }
+          throw err;
+        }
+        if (waitedMs > 0) {
+          logger.debug?.(`[yandex] синхронный поиск: ожидание слота ${waitedMs} мс`);
+        }
+      }
+      const response = await fetchImpl(YANDEX_SEARCH_SYNC_URL, {
+        method: "POST",
+        headers: request.headers,
+        body: request.body,
+        signal,
       });
+      if (!response.ok) {
+        const message = `HTTP ${response.status} при синхронном поиске: ${await readResponseText(response)}`;
+        if (response.status === 429 && rateLimited === undefined) {
+          rateLimited = message;
+          logger.debug?.(`[yandex] синхронный поиск: HTTP 429, повтор`);
+          continue;
+        }
+        throw new EngineError("yandex", message, { status: response.status });
+      }
+      const payload = (await response.json()) as SyncPayload;
+      return rowsFromRawData(payload.rawData, "синхронный ответ без rawData");
     }
-    const payload = (await response.json()) as SyncPayload;
-    return rowsFromRawData(payload.rawData, "синхронный ответ без rawData");
   } catch (err) {
     throw failure(err);
   }

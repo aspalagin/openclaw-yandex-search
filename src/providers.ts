@@ -7,12 +7,12 @@
  * Всё остальное ядро отбрасывает, поэтому пометки источника здесь нет.
  */
 
-import { PLUGIN_ID, pluginEntryConfig, pluginMaxResults, pluginYandexMode, resolveCredentials } from "./env.js";
+import { PLUGIN_ID, pluginEntryConfig, pluginMaxResults, pluginYandexMode, pluginYandexSyncLimits, resolveCredentials } from "./env.js";
 import { runMultiSearch } from "./multi.js";
 import { loadWebSearchSdk, localWebSearchSdk, type WebSearchFilterError, type WebSearchSdk } from "./sdk.js";
 import type { EngineSearchParams, FetchLike, PluginLogger } from "./types.js";
 import { abortReason, errorMessage, silentLogger, truncate } from "./util.js";
-import { resolveYandexMode, resolveYandexPeriod, searchYandex } from "./yandex.js";
+import { resolveYandexMode, resolveYandexPeriod, resolveYandexSyncLimits, searchYandex } from "./yandex.js";
 
 /** Сколько строк отдаём модели по умолчанию (ядро всё равно режет до 10). */
 export const DEFAULT_RETURN_COUNT = 10;
@@ -282,7 +282,10 @@ export function createMultiSearchProviderPlugin(deps: ProviderDeps = {}): WebSea
           credentials,
           logger,
           fetchImpl: deps.fetchImpl,
-          yandex: { mode: resolveYandexMode(pluginYandexMode(ctx.config, deps.pluginConfig)) },
+          yandex: {
+            mode: resolveYandexMode(pluginYandexMode(ctx.config, deps.pluginConfig)),
+            ...resolveYandexSyncLimits(pluginYandexSyncLimits(ctx.config, deps.pluginConfig)),
+          },
           now: deps.now?.(),
         });
         if (!outcome.ok) {
@@ -380,6 +383,7 @@ export function createYandexSearchProviderPlugin(deps: ProviderDeps = {}): WebSe
               logger,
               period: period.period,
               mode: resolveYandexMode(pluginYandexMode(ctx.config, deps.pluginConfig)),
+              ...resolveYandexSyncLimits(pluginYandexSyncLimits(ctx.config, deps.pluginConfig)),
             })
           ).slice(0, parsed.count);
           const payload = { results: rows, count: rows.length, tookMs: Date.now() - startedAt };

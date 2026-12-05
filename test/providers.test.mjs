@@ -1,9 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createMultiSearchProviderPlugin, createYandexSearchProviderPlugin, parseSearchArgs, resetWarnings } from "../src/providers.ts";
-import { resolveCredentials, pluginMaxResults, readEnvValue } from "../src/env.ts";
+import { resolveCredentials, pluginMaxResults, pluginYandexSyncLimits, readEnvValue } from "../src/env.ts";
+import { resetYandexSyncGates } from "../src/rate-limit.ts";
 import { loadWebSearchSdk, localWebSearchSdk, resetWebSearchSdk } from "../src/sdk.ts";
-import { BRAVE, YANDEX_ASYNC, collectLogger, createFakeFetch, fixture, happyHandlers, textResponse } from "./helpers.mjs";
+import {
+  BRAVE,
+  YANDEX_ASYNC,
+  YANDEX_SYNC,
+  collectLogger,
+  createFakeFetch,
+  fixture,
+  happyHandlers,
+  jsonResponse,
+  textResponse,
+  yandexSyncResponse,
+} from "./helpers.mjs";
 
 const yandexXml = fixture("yandex-ok.xml");
 const braveJson = fixture("brave-ok.json");
@@ -157,6 +169,45 @@ test("multi provider: отмена пробрасывается исключен
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(tool.execute({ query: "отмена" }, { signal: controller.signal }), (err) => err.name === "AbortError");
+});
+
+test("очередь синхронных запросов: yandex.syncMinIntervalMs и yandex.syncMaxQueueWaitMs из конфига доходят до обоих провайдеров", async () => {
+  resetYandexSyncGates();
+  const yandex = { apiKey: "cfg-y", folderId: "cfg-queue", mode: "sync", syncMinIntervalMs: 60_000, syncMaxQueueWaitMs: 0 };
+  const config = { plugins: { entries: { "openclaw-yandex-search": { config: { yandex, brave: { apiKey: "cfg-b" } } } } } };
+  assert.deepEqual(pluginYandexSyncLimits(config), { syncMinIntervalMs: 60_000, syncMaxQueueWaitMs: 0 });
+  assert.deepEqual(pluginYandexSyncLimits({}, { yandex: { syncMinIntervalMs: 500 } }), { syncMinIntervalMs: 500, syncMaxQueueWaitMs: undefined });
+  assert.deepEqual(pluginYandexSyncLimits({}), { syncMinIntervalMs: undefined, syncMaxQueueWaitMs: undefined });
+
+  const { fetchImpl, calls } = createFakeFetch([
+    { match: YANDEX_SYNC, handle: () => jsonResponse(yandexSyncResponse(yandexXml)) },
+    { match: BRAVE, handle: () => jsonResponse(JSON.parse(braveJson)) },
+  ]);
+  const syncCalls = () => calls.filter((call) => call.url === YANDEX_SYNC).length;
+  const { logger, lines } = collectLogger();
+  const searchConfig = { cacheTtlMinutes: 0 };
+
+  // Первый поиск занял слот каталога; второму ждать минуту при лимите 0, поэтому Яндекс не опрашивается и отвечает один Brave.
+  const multi = createMultiSearchProviderPlugin({ fetchImpl, logger, sdk: localWebSearchSdk }).createTool({ config, searchConfig });
+  const [first, second] = await Promise.all([multi.execute({ query: "очередь multi первый" }), multi.execute({ query: "очередь multi второй" })]);
+  assert.equal(first.count, 3);
+  assert.equal(second.count, 2);
+  assert.equal(syncCalls(), 1);
+  assert.equal(lines.warn.length, 1);
+  assert.match(lines.warn[0], /yandex упал .*очередь синхронного поиска переполнена.*при лимите 0 мс.*очередь multi второй/);
+
+  const single = createYandexSearchProviderPlugin({ fetchImpl, sdk: localWebSearchSdk }).createTool({ config, searchConfig });
+  const rejected = await single.execute({ query: "очередь yandex" });
+  assert.equal(rejected.error, "provider_error");
+  assert.match(rejected.message, /очередь синхронного поиска переполнена/);
+  assert.equal(syncCalls(), 1);
+
+  // Без настроек очереди действуют значения по умолчанию: свободный слот занимается без ожидания.
+  resetYandexSyncGates();
+  const plain = { plugins: { entries: { "openclaw-yandex-search": { config: { yandex: { apiKey: "cfg-y", folderId: "cfg-queue", mode: "sync" } } } } } };
+  const passed = await createYandexSearchProviderPlugin({ fetchImpl, sdk: localWebSearchSdk }).createTool({ config: plain, searchConfig }).execute({ query: "очередь по умолчанию" });
+  assert.equal(passed.count, 2);
+  assert.equal(syncCalls(), 2);
 });
 
 test("yandex provider: успех, provider_error, missing_yandex_api_key", async () => {

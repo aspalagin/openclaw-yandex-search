@@ -93,4 +93,5 @@ export function happyHandlers({ yandexXml, braveJson }) {
   ];
 }
 
-export const fastYandex = { pollInitialDelayMs: 1, pollIntervalMs: 1 };
+/** Быстрый Яндекс для тестов: опрос операции без пауз, очередь синхронных запросов отключена. */
+export const fastYandex = { pollInitialDelayMs: 1, pollIntervalMs: 1, syncMinIntervalMs: 0 };
