@@ -2,7 +2,7 @@
   "id": "openclaw-yandex-search",
   "name": "Yandex + Brave Search",
   "description": "Yandex + Brave: параллельный веб-поиск по двум движкам с дедупликацией и учётом ошибок движков. Отдельно доступен провайдер Yandex Search API v2.",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "categories": [
     "web"
   ],
